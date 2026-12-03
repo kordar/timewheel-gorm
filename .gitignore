@@ -1,0 +1,8 @@
+.idea/
+.vscode/
+*.iml
+*.exe
+*.test
+*.out
+coverage.*
+vendor/
