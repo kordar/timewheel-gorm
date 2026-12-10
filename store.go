@@ -12,12 +12,15 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"strings"
 	"time"
 
 	"github.com/kordar/timewheel"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+var _ timewheel.Querier = (*Store)(nil)
 
 const (
 	defaultTable  = "timewheel_task"
@@ -167,37 +170,99 @@ func (s *Store) Remove(ctx context.Context, key string) error {
 // Load 合并读取全部分表中的任务。
 func (s *Store) Load(ctx context.Context) ([]*timewheel.Task, error) {
 	var tasks []*timewheel.Task
-	for i := 0; i < s.shards; i++ {
-		name := s.table
-		if s.shards > 1 {
-			name = fmt.Sprintf("%s_%d", s.table, i)
-		}
+	for _, name := range s.Tables() {
 		var models []TaskModel
 		if err := s.db.WithContext(ctx).Table(name).Find(&models).Error; err != nil {
 			return nil, fmt.Errorf("timewheel-gorm: load %s: %w", name, err)
 		}
 		for i := range models {
-			m := &models[i]
-			task := &timewheel.Task{
-				Key:       m.Key,
-				Type:      timewheel.TaskType(m.Type),
-				Deadline:  m.Deadline,
-				Interval:  time.Duration(m.Interval),
-				Count:     m.Count,
-				Fired:     m.Fired,
-				CreatedAt: m.CreatedAt,
-				UpdatedAt: m.UpdatedAt,
-			}
-			if m.Value != "" {
-				var value any
-				if err := json.Unmarshal([]byte(m.Value), &value); err == nil {
-					task.Value = value
-				} else {
-					task.Value = m.Value
-				}
-			}
-			tasks = append(tasks, task)
+			tasks = append(tasks, modelToTask(&models[i]))
 		}
 	}
 	return tasks, nil
+}
+
+// Get 按 key 读取单条任务（只查对应分表）。
+func (s *Store) Get(ctx context.Context, key string) (*timewheel.Task, bool, error) {
+	if key == "" {
+		return nil, false, nil
+	}
+	var m TaskModel
+	err := s.db.WithContext(ctx).Table(s.shardTable(key)).
+		Where("task_key = ?", key).Take(&m).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("timewheel-gorm: get %q: %w", key, err)
+	}
+	return modelToTask(&m), true, nil
+}
+
+// Query 在全部分表上过滤并分页（先合并再内存分页，分表场景保证稳定结果）。
+func (s *Store) Query(ctx context.Context, filter timewheel.QueryFilter) (timewheel.QueryResult, error) {
+	var matched []*timewheel.Task
+	for _, name := range s.Tables() {
+		q := s.db.WithContext(ctx).Table(name)
+		if filter.Prefix != "" {
+			q = q.Where("task_key LIKE ?", escapeLike(filter.Prefix)+"%")
+		}
+		if filter.KeyContains != "" {
+			q = q.Where("task_key LIKE ?", "%"+escapeLike(filter.KeyContains)+"%")
+		}
+		if !filter.DeadlineFrom.IsZero() {
+			q = q.Where("deadline >= ?", filter.DeadlineFrom)
+		}
+		if !filter.DeadlineTo.IsZero() {
+			q = q.Where("deadline <= ?", filter.DeadlineTo)
+		}
+		var models []TaskModel
+		if err := q.Find(&models).Error; err != nil {
+			return timewheel.QueryResult{}, fmt.Errorf("timewheel-gorm: query %s: %w", name, err)
+		}
+		for i := range models {
+			matched = append(matched, modelToTask(&models[i]))
+		}
+	}
+	total := len(matched)
+	limit := timewheel.NormalizeQueryLimit(filter.Limit, 500)
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= total {
+		return timewheel.QueryResult{Tasks: []*timewheel.Task{}, Total: total}, nil
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	return timewheel.QueryResult{Tasks: matched[offset:end], Total: total}, nil
+}
+
+func modelToTask(m *TaskModel) *timewheel.Task {
+	task := &timewheel.Task{
+		Key:       m.Key,
+		Type:      timewheel.TaskType(m.Type),
+		Deadline:  m.Deadline,
+		Interval:  time.Duration(m.Interval),
+		Count:     m.Count,
+		Fired:     m.Fired,
+		CreatedAt: m.CreatedAt,
+		UpdatedAt: m.UpdatedAt,
+	}
+	if m.Value != "" {
+		var value any
+		if err := json.Unmarshal([]byte(m.Value), &value); err == nil {
+			task.Value = value
+		} else {
+			task.Value = m.Value
+		}
+	}
+	return task
+}
+
+func escapeLike(s string) string {
+	replacer := strings.NewReplacer("%", "\\%", "_", "\\_")
+	return replacer.Replace(s)
 }
